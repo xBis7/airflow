@@ -65,8 +65,9 @@ so a breeze started from another worktree fails with "container name is already 
 Watch the run from the host: Grafana at <http://localhost:23000>, dashboard "Scheduler
 performance"; Jaeger at <http://localhost:26686>; Prometheus at <http://localhost:29090>.
 
-The first run on a machine raises the Postgres connection limit the profile needs, persists it
-in the breeze volume and restarts the container from inside breeze. If the restart is not
+The first run on a machine raises the Postgres connection limit the profile needs and the length of
+the statement text that Postgres keeps per backend, persists them in the breeze volume and restarts the
+container from inside breeze. If the restart is not
 possible, the test fails with the command to run on the host.
 
 ## Comparing new code with the original
@@ -204,6 +205,76 @@ pytest airflow-core/tests/integration/performance/test_in_flight_runs_perf.py -s
 `perf_dag` takes `PERF_TEST__DAG_RUN_COUNT` and `PERF_TEST__MAPPED_TASK_COUNT`, as above. The dashboard's
 scheduler loop duration and scheduler CPU show the cost per loop.
 
+## Deferred fan-out load
+
+`test_deferred_fan_out`, in `test_deferred_fan_out_perf.py`, measures several schedulers sharing Dag runs
+that all become large at the same moment. Use it for a change to how the schedulers lock or share Dag runs
+and task instances, to the expansion of mapped task groups, or to the examination of a run with thousands
+of task instances.
+
+It creates one run of `perf_pipeline_dag` and many runs of `perf_deferred_task_group_dag`. The first task of
+each of those runs defers until the pipeline run succeeds, so the deployment runs a triggerer. The pipeline
+waits, so that every run is deferred first, and returns a number. The runs then resume within one trigger
+poll of each other (5 seconds), and each expands that many copies of a group of nine stages, all task
+instances of a run at once. The schedulers choose their runs on their own: nothing changes the rows after
+they are created.
+
+The file has two test functions. `test_deferred_fan_out_quick` is a fixed small load (3 runs, 10 copies, a
+20 second pipeline, 240 second timeout) that ends within five minutes: run it first, to check the setup and
+every query behind the result. `test_deferred_fan_out` is the full load.
+
+```bash
+pytest airflow-core/tests/integration/performance/test_deferred_fan_out_perf.py -s -k "quick and new_code"
+pytest airflow-core/tests/integration/performance/test_deferred_fan_out_perf.py -s -k "new_code and not quick"
+```
+
+The test case ends with a `RESULT {...}` line, also when the runs fail or the timeout passes, with what
+was collected until then. It fails on a deadlock, and when not every run was deferred at the moment the
+pipeline finished (`dag_runs_deferred_together`): raise `PERF_TEST__PIPELINE_SECONDS` then.
+
+- `seconds_to_expand`, `seconds_to_finish` and `dag_run_seconds` count from the moment the pipeline run
+  finished. A wide spread in `dag_run_seconds` means the schedulers served some runs before others.
+- Where a task instance's time went, each as p50, p95 and max, from the timestamps on the rows:
+  `seconds_to_resume` (pipeline finished to the waiting task finished: the trigger, the scheduler and the
+  worker), `seconds_resumed_to_first_stage_scheduled` (the expansion of a run),
+  `seconds_stage_finished_to_next_scheduled` (the scheduler noticing a finished stage and scheduling the
+  next one), `seconds_scheduled_to_queued` (the scheduler's critical section), `seconds_queued_to_started`
+  (the executor and the worker) and `seconds_running`.
+- `stage_instances_per_scheduler` is how many task instances each scheduler queued, and
+  `stage_instances_per_second_by_quarter` the finish rate in each quarter of the load: a falling rate means
+  the load slows down as rows pile up.
+- `task_instance_table`, `dag_run_table` and `wal_mb_per_1000_task_instances` come from `db_stats.py`: row
+  updates per task instance, the share of HOT updates, index growth and dead rows.
+- `lock_wait_seconds`, `max_waiting_backends` and `top_waits` come from `db_locks.py`, which samples every
+  second the backends that wait on a lock and the queries that block them.
+- `statement_seconds`, `top_statements`, `max_active_backends`, `max_idle_in_transaction` and
+  `longest_transaction_seconds` come from `db_activity.py`, which samples every second the statements that
+  are executing: a statement's `seconds` is its share of the database time, and the first place to look
+  for something to optimize.
+- The sampled seconds are estimates: a wait or a statement shorter than a second is seen only when a
+  sample falls inside it.
+- Both samplers also print a `[lock waits ...]` and a `[statements ...]` line every minute, with the
+  totals so far and the top waits and statements of that minute, so a run that is interrupted still
+  shows them and a change in what the database is busy with shows when it happens.
+- `deadlocks` and `rollbacks` are Postgres' counters over the run.
+
+Most scheduler queries skip locked rows instead of waiting for them, so `lock_wait_seconds` does not show
+that contention. The `scheduler.critical_section_busy` metric counts the loops in which a scheduler found
+the pool lock taken and queued nothing; read it in Prometheus. Each scheduler process is its own
+`exported_instance` there and on the dashboard, and its own `role` (`scheduler`, `scheduler_2`, ...) in the
+CPU and memory panels.
+
+| Setting             | Default | Override                        | Effect                                              |
+|---------------------|---------|---------------------------------|-----------------------------------------------------|
+| `scheduler_count`   | `3`     | `PERF_TEST__SCHEDULER_COUNT`    | Scheduler processes.                                |
+| `dag_run_count`     | `35`    | `PERF_TEST__DAG_RUN_COUNT`      | Runs that wait for the pipeline.                    |
+| `copy_count`        | `667`   | `PERF_TEST__GROUP_COPY_COUNT`   | Copies of the nine stages per run; 667 are about 6,000 task instances. |
+| `pipeline_seconds`  | `60`    | `PERF_TEST__PIPELINE_SECONDS`   | How long the pipeline waits before it finishes.     |
+| `timeout_seconds`   | `14400` | `PERF_TEST__TIMEOUT_SECONDS`    | Give up on a test case after this.                  |
+
+The settings apply to `test_deferred_fan_out` only, except `scheduler_count`. The defaults create about
+210,000 task instances per test case, which takes hours to run.
+
 ## Adjusting the harness
 
 - The load: edit the numbers at the top of the test function, or override them in the shell. A number that
@@ -219,8 +290,9 @@ scheduler loop duration and scheduler CPU show the cost per loop.
   size sets the Dag's tasks, as `dags/perf_in_flight_dag.py` does. `create_runs` serializes every Dag in the
   folder. Keep task bodies empty, or the run turns into a worker throughput test.
 - A new kind of load or measurement: keep it in its own module, so the next scenario can reuse it, like
-  `running_tasks.py` (seeded running tasks, the heartbeat senders) and `db_stats.py` (Postgres counters
-  of any table: HOT updates, dead rows, index growth, WAL).
+  `running_tasks.py` (seeded running tasks, the heartbeat senders), `db_stats.py` (Postgres counters
+  of any table: HOT updates, dead rows, index growth, WAL), `db_locks.py` (lock waits, deadlocks) and
+  `db_activity.py` (the statements the database spends its time on).
 
 ## Profiles
 

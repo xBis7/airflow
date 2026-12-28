@@ -369,31 +369,36 @@ def restart_postgres_container(postgres_container: str) -> bool:
     return True
 
 
-def ensure_postgres_max_connections(required: int) -> None:
-    """Raise the metadata DB's ``max_connections`` to ``required`` if it is lower, restarting it once."""
+def read_postgres_setting(name: str) -> int:
+    """Return the value the metadata DB server runs with for the integer setting ``name``."""
+    return int(run_psql(f"SELECT setting FROM pg_settings WHERE name = '{name}'"))
+
+
+def ensure_postgres_settings(minimums: dict[str, int]) -> None:
+    """Raise each integer server setting of ``minimums`` that is lower, restarting the metadata DB once."""
     try:
-        current = int(run_psql("show max_connections"))
+        current = {name: read_postgres_setting(name) for name in minimums}
     except FileNotFoundError:
         raise RuntimeError("psql not found: this helper runs inside the breeze environment")
-    if current >= required:
+    too_low = {name: value for name, value in minimums.items() if current[name] < value}
+    if not too_low:
         return
 
     # Persisted in the data volume; takes effect at server start, hence the restart.
-    run_psql(f"ALTER SYSTEM SET max_connections = {required}")
+    for name, value in too_low.items():
+        run_psql(f"ALTER SYSTEM SET {name} = {value}")
     postgres_container = find_postgres_container()
-    log.info(
-        "Raised postgres max_connections from %s to %s; restarting %s", current, required, postgres_container
-    )
+    log.info("Raised postgres settings from %s to %s; restarting %s", current, too_low, postgres_container)
     if postgres_container is not None and restart_postgres_container(postgres_container):
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             with contextlib.suppress(subprocess.CalledProcessError):
-                if int(run_psql("show max_connections")) >= required:
+                if all(read_postgres_setting(name) >= value for name, value in too_low.items()):
                     return
             time.sleep(2)
     raise RuntimeError(
-        f"postgres max_connections={current} is below the {required} needed. The new value is "
-        "persisted and applies after a restart, which could not be done from here: run "
+        f"postgres runs with {current}, below the {too_low} needed. The new values are "
+        "persisted and apply after a restart, which could not be done from here: run "
         f"`docker restart {postgres_container or '<breeze project>-postgres-1'}` on the host, then re-run the test."
     )
 
@@ -454,6 +459,7 @@ def start_processes(
     api_server_workers: int,
     port: int = API_SERVER_PORT,
     triggerer: bool = False,
+    scheduler_count: int = 1,
     env: dict[str, str] | None = None,
 ) -> tuple[dict[str, subprocess.Popen], float]:
     """Start the processes of a Celery executor setup, keyed by role, plus the scheduler's start time."""
@@ -473,7 +479,10 @@ def start_processes(
         # There isn't any actual execution before the scheduler start,
         # so timing starts here and includes the settle sleep below.
         scheduler_started_at = time.monotonic()
-        processes["scheduler"] = start_process(["airflow", "scheduler"], env)
+        for index in range(1, scheduler_count + 1):
+            # The first keeps the role name that a single scheduler has.
+            role = "scheduler" if index == 1 else f"scheduler_{index}"
+            processes[role] = start_process(["airflow", "scheduler"], env)
 
         # Enough for a misconfigured process to have exited.
         time.sleep(5)

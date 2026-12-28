@@ -48,7 +48,7 @@ from tests_common.test_utils.integration_setup import (
     ProgressReporter,
     build_testing_bundle_config,
     compute_usable_cpu_count,
-    ensure_postgres_max_connections,
+    ensure_postgres_settings,
     export_setting,
     print_to_terminal,
     run_psql,
@@ -73,6 +73,9 @@ RESULT_BACKEND_POOL_SIZE = 1
 RESULT_BACKEND_MAX_OVERFLOW = 1
 # psql, the test process and the usage poller.
 DB_CONNECTION_HEADROOM = 20
+# Postgres' default of 1024 cuts an ORM statement inside its column list, before the table and the
+# conditions, so the statements that db_locks.py and db_activity.py sample could not be told apart.
+ACTIVITY_QUERY_BYTES = 16384
 
 CPUS = compute_usable_cpu_count()
 
@@ -107,11 +110,12 @@ PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
-def compute_required_db_connections(sizing: dict[str, Any]) -> int:
+def compute_required_db_connections(sizing: dict[str, Any], *, scheduler_count: int, triggerer: bool) -> int:
     """Peak connections the deployment can open against the metadata DB."""
     # Tasks use the Execution API and never connect.
-    scheduler = 1
-    airflow_processes = scheduler + sizing["api_server_workers"] + sizing["worker_count"]
+    airflow_processes = (
+        scheduler_count + int(triggerer) + sizing["api_server_workers"] + sizing["worker_count"]
+    )
     per_airflow_process = DB_POOL_SIZE + DB_MAX_OVERFLOW
     # One result-backend pool per Celery child.
     celery_children = sizing["worker_count"] * sizing["worker_concurrency"]
@@ -126,6 +130,9 @@ class PerformanceHarness:
 
     profile = os.environ.get("PERF_TEST__PROFILE", "dynamic")  # key of PROFILES; sizes the deployment
     sizing: dict[str, Any]
+    # Class-level like the profile: they size the connection limit before the database is created.
+    scheduler_count = 1
+    triggerer = False  # only for Dags that defer
 
     @classmethod
     def setup_class(cls):
@@ -136,7 +143,14 @@ class PerformanceHarness:
 
         wait_for_otel_collector(OTEL_COLLECTOR_HOST, OTEL_COLLECTOR_PORT)
         # Exceeding the limit kills the scheduler mid-run.
-        ensure_postgres_max_connections(compute_required_db_connections(cls.sizing))
+        ensure_postgres_settings(
+            {
+                "max_connections": compute_required_db_connections(
+                    cls.sizing, scheduler_count=cls.scheduler_count, triggerer=cls.triggerer
+                ),
+                "track_activity_query_size": ACTIVITY_QUERY_BYTES,
+            }
+        )
 
         # The pytest plugin strips AIRFLOW__* variables; scheduler and API server must share the secret.
         os.environ["AIRFLOW__API_AUTH__JWT_SECRET"] = "test-secret-key-for-testing"
@@ -219,6 +233,8 @@ class PerformanceHarness:
             worker_count=self.sizing["worker_count"],
             worker_concurrency=self.sizing["worker_concurrency"],
             api_server_workers=self.sizing["api_server_workers"],
+            triggerer=self.triggerer,
+            scheduler_count=self.scheduler_count,
             env=code.env,
         )
         try:
